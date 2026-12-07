@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brave-url-decloak"
+version = "0.1.0"
+description = "Offline scaffold for parsing and verifying Brave URL-cloak token structure"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["cryptography>=41"]
+
+[project.optional-dependencies]
+observe = ["playwright>=1.40"]
+playwright = ["playwright>=1.40"]
+
+[project.scripts]
+brave-observe = "brave_url_decloak.observe:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
