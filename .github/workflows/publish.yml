@@ -1,0 +1,113 @@
+name: Publish to PyPI
+
+# Manual trigger only: no push, tag, PR, schedule, or reusable-workflow entry point.
+on:
+  workflow_dispatch:
+
+# Two dispatches must never publish at the same time; queue later runs instead
+# of cancelling a run that may already be uploading.
+concurrency:
+  group: publish-pypi
+  cancel-in-progress: false
+
+# Deny by default; each job opts into only the scopes it needs.
+permissions: {}
+
+jobs:
+  build:
+    name: Build, check and test distributions
+    # workflow_dispatch accepts arbitrary refs; publishing is limited to the
+    # repository's default branch even when a caller supplies --ref.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install build and verification tools
+        run: python -m pip install --upgrade build twine pytest
+
+      - name: Build wheel and source distribution
+        run: python -m build
+
+      - name: Check distribution metadata
+        run: python -m twine check dist/*
+
+      - name: Verify license notices are packaged
+        run: |
+          python - <<'PY'
+          import sys
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          files = sorted(Path("dist").iterdir())
+          wheels = [p for p in files if p.suffix == ".whl"]
+          sdists = [p for p in files if p.name.endswith(".tar.gz")]
+          if len(files) != 2 or len(wheels) != 1 or len(sdists) != 1:
+              sys.exit(f"expected exactly one wheel and one sdist: {[p.name for p in files]}")
+
+          with zipfile.ZipFile(wheels[0]) as archive:
+              wheel_names = archive.namelist()
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              sdist_names = archive.getnames()
+
+          def contains(names, suffix):
+              return any(name == suffix or name.endswith("/" + suffix) for name in names)
+
+          notices = ("LICENSE", "_assets/LICENSE-MIT", "_assets/LICENSE-APACHE")
+          for notice in notices:
+              for kind, names in (("wheel", wheel_names), ("sdist", sdist_names)):
+                  if not contains(names, notice):
+                      sys.exit(f"{notice} missing from {kind}")
+          PY
+
+      - name: Run test suite against the installed wheel
+        run: |
+          python -m pip install --no-cache-dir dist/*.whl
+          cd "$RUNNER_TEMP"
+          # -c /dev/null keeps pytest from loading the checkout's pythonpath,
+          # so imports resolve to the wheel installed above, not to src/.
+          python -m pytest "$GITHUB_WORKSPACE/tests" -q -c /dev/null -p no:cacheprovider
+
+      - name: Upload verified distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified artifacts to PyPI
+    needs: build
+    # Repeated for clarity: a skipped build job must never lead to an upload.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/brave-url-decloak
+    # The OIDC token is granted here only; the build job cannot mint one.
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distributions built by this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

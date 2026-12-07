@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,6 +8,12 @@ version = "0.1.0"
 description = "Offline scaffold for parsing and verifying Brave URL-cloak token structure"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = [
+    "LICENSE",
+    "src/brave_url_decloak/decrypt/_assets/LICENSE-MIT",
+    "src/brave_url_decloak/decrypt/_assets/LICENSE-APACHE",
+]
 dependencies = ["cryptography>=41"]
 
 [project.optional-dependencies]

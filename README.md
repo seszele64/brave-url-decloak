@@ -137,3 +137,11 @@ python3 -m pytest tests/ -q
 
 `pyproject.toml` adds `src` to pytest's `pythonpath`, so the suite runs from a
 checkout without a separate install step.
+
+## License
+
+The project's own code and docs are MIT-licensed; see [`LICENSE`](LICENSE).
+The bundled Brave POPRF/WASM assets under `src/brave_url_decloak/decrypt/_assets/`
+carry their original third-party notices — `LICENSE-MIT` (Copyright (c) 2025
+Brave Software, Inc.) and `LICENSE-APACHE` (Apache License 2.0) — reproduced
+verbatim and not relicensed by this project.

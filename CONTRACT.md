@@ -1,9 +1,9 @@
 # Contract: Brave URL-cloak decoder scaffold (local, pre-implementation)
 
-Context: standalone Python 3 package under `/home/tr1x/programming/brave-url-decloak`
-(hyphenated lowercase directory; `README` + `pyproject` + `src` + `tests`). `cryptography`
-49.0.0 is available; `pytest` is the expected convention but its exact invocation is not yet
-verified. This is a scaffold for investigation, not a production decoder.
+Context: standalone Python 3 package at this repository's root (hyphenated lowercase
+project; `README` + `pyproject` + `src` + `tests`). `cryptography` 49.0.0 is available;
+`pytest` is the expected convention but its exact invocation is not yet verified. This is a
+scaffold for investigation, not a production decoder.
 
 ## Promise
 A caller can extract a cloaked URL's token from a local string, or learn that no cloak marker

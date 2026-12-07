@@ -1,0 +1,2 @@
+include CONTRACT.md CONTRACT.observe-cli.md LICENSE README.md
+recursive-include tests *.py
