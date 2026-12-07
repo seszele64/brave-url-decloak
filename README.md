@@ -1,70 +1,88 @@
 # brave-url-decloak
 
+[![Python ≥ 3.10](https://img.shields.io/badge/Python-%3E%3D3.10-blue)](pyproject.toml) [![Node.js ≥ 18](https://img.shields.io/badge/Node.js-%3E%3D18-green)](#install)
+
 Get the destination URL from a Brave Search cloaked link (`/go/v1/<token>` or
 `/go/v1#<token>`) without opening that destination in a browser. The
 `brave_url_decloak.decrypt` package does this programmatically; the root
 `brave_url_decloak` API stays offline and never produces a clean URL.
 
-## Prerequisites
-
-- Python 3.10 or newer (`requires-python = ">=3.10"` in `pyproject.toml`).
-- `cryptography>=41`, installed with the package.
-- Node.js 18 or newer at runtime: the decrypt flow runs the bundled POPRF WASM
-  through a local Node bridge.
-- Playwright and an installed Chrome are needed only for the optional observe
-  CLI, not for decryption.
-
 ## Install
 
-From a local checkout of this repository (the project uses a `src/` layout):
+You need Python 3.10 or newer, Node.js 18 or newer on your `PATH` (the decrypt
+flow runs the bundled POPRF WASM through a local Node bridge), and `pip`.
+`cryptography>=41` is installed for you as a dependency.
+
+From a checkout (the project uses a `src/` layout):
 
 ```sh
+git clone https://github.com/seszele64/brave-url-decloak.git
+cd brave-url-decloak
 python3 -m pip install -e .
 ```
 
-This provides the `brave-decrypt` and `brave-observe` commands.
-
-## Decrypt from the CLI
-
-The command below is illustrative: replace the placeholder with a real token or
-cloak URL before running it.
+To keep the install isolated, create a virtual environment first:
 
 ```sh
-brave-decrypt 'https://search.brave.com/go/v1#REPLACE_WITH_CLOAK_TOKEN'
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install -e .
 ```
 
-The CLI accepts one or more cloak URLs or bare tokens. Its synopsis uses
-angle-bracket placeholders, quoted here so a shell does not read them as
-redirection:
+Check that the CLI is available:
 
 ```sh
-brave-decrypt '<cloak-url-or-token>' ['<cloak-url-or-token>' ...]
+brave-decrypt --help
+# usage: brave-decrypt <cloak-url-or-token> [<cloak-url-or-token> ...]
 ```
 
-Failures are reported as `N. error: ...` on stderr; the command exits 1 if any
-input failed and 2 if no arguments were given.
+This installs both console scripts; the observer's Playwright dependency is
+optional and is installed only with the `.[observe]` extra shown below.
 
-## Python usage
+## Example
 
-Also illustrative — substitute a real token:
+The token below is a placeholder; replace it with a cloak URL or bare token you
+want to resolve:
+
+```sh
+brave-decrypt 'https://search.brave.com/go/v1#EXAMPLE_FAKE_TOKEN_NOT_REAL'
+```
+
+A real token would print a line like this:
+
+```text
+1. https://example.com/path
+```
+
+The same call in Python:
 
 ```python
-from brave_url_decloak.decrypt import decrypt_token, decrypt_url
+from brave_url_decloak.decrypt import decrypt_url
 
-decrypt_token("REPLACE_WITH_BARE_TOKEN")
-decrypt_url("https://search.brave.com/go/v1#REPLACE_WITH_CLOAK_TOKEN")
+print(decrypt_url("https://search.brave.com/go/v1#EXAMPLE_FAKE_TOKEN_NOT_REAL"))
+# -> https://example.com/path (illustrative)
 ```
 
-Both return the destination URL as a string. They verify the token's Ed25519
-signature, blind the token's `index` with the bundled POPRF WASM through Node.js,
-send **one** `POST` to Brave's key service at
-`https://search.brave.com/api/urlkey`, finalize and proof-check the response,
-then AES-GCM decrypt the result. No login, cookies, browser, or clicks are
-involved — but decryption does depend on that live Brave service being
-reachable; it is not an offline operation. Errors are typed
-(`InvalidCloakDataError`, `NodeBridgeError`, `PoprfRejectedError`,
-`DerivationServiceError`), and the flow fails closed rather than returning a
-best-effort destination.
+`decrypt_token("...")` takes a bare token instead and also returns the
+destination string. For each token, the flow verifies its Ed25519 signature,
+blinds the token's `index` with the bundled POPRF WASM through Node.js, sends
+one POST to Brave's key service at `https://search.brave.com/api/urlkey`,
+finalizes and proof-checks the response, then AES-GCM decrypts the destination.
+No login, cookies, browser, or clicks are involved, and one request is sent per
+token — but the live Brave service must be reachable. Pass multiple cloak URLs
+or bare tokens as arguments for one result line per input; `N. error: ...` goes
+to stderr, with exit 1 if any input failed and 2 if no arguments were given.
+Failures are typed (`InvalidCloakDataError`, `NodeBridgeError`,
+`PoprfRejectedError`, `DerivationServiceError`) and fail closed instead of
+returning a best-effort destination.
+
+## Why I built it
+
+I wanted the destination of Brave Search cloaked links without opening them in
+a browser. The manual observer was the independent check: during development
+its browser-observed destinations matched the decrypt results 3/3. I kept the
+observer separate as a verification tool and kept the offline root API
+network-free, so token structure remains auditable without calling Brave.
 
 ## Offline root API (`brave_url_decloak`)
 
@@ -106,7 +124,8 @@ the decrypt path. It opens one to three supplied cloak URLs in a visible Chrome
 window, lets you confirm each redirect by hand, and prints the final top-level
 URL the browser reached, labeled `observed` — explicitly not canonical, decoded,
 or verified. It decodes no tokens and runs no clicks or page scripts of its own.
-It needs the optional Playwright extra and an installed Chrome; see
+It needs the optional Playwright extra (`python3 -m pip install -e '.[observe]'`)
+and an installed Chrome; see
 [`CONTRACT.observe-cli.md`](CONTRACT.observe-cli.md) for the exact behaviour,
 output format, and limits.
 
