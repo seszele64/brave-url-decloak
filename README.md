@@ -1,7 +1,9 @@
 # brave-url-decloak
 
-An **offline investigation scaffold** for the structure of Brave's cloaked
-search-result URLs. It is not a production decoder.
+An investigation scaffold for the structure of Brave's cloaked search-result
+URLs. The root `brave_url_decloak` API stays **offline** and never produces a
+clean URL; the separate `brave_url_decloak.decrypt` package performs full
+programmatic decryption.
 
 ## What it does
 
@@ -31,13 +33,44 @@ All failures downstream of extraction are typed exceptions
 `InvalidSignatureError`); the functions fail closed and never return a
 best-effort fallback.
 
-## Explicitly out of scope
+## Out of scope for the offline root API
+
+Everything above stays offline and network-free:
 
 - No network calls, Brave endpoints, or SearXNG changes.
-- No full decloak: no clean URL is produced.
-- No POPRF service/WASM, no key derivation, and no claim that end-to-end
-  decryption of real Brave ciphertext works.
+- No clean URL is produced; `poprf_evaluate(...)` always raises
+  `NotImplementedError` and `aes_gcm_decrypt(...)` uses only a caller-supplied
+  key.
+- No POPRF service/WASM or key derivation in the root package.
 - No server TTL semantics beyond the client-side age check.
+
+## Full decryption (`brave_url_decloak.decrypt`)
+
+The separate `decrypt` package derives the destination for a real cloak token.
+It verifies the Ed25519 signature, blinds the token's `sid`/`index` with
+Brave's bundled RFC 9497 POPRF WASM, makes **one** `POST` to Brave's
+`/api/urlkey`, finalizes/proof-checks the response, and AES-GCM decrypts the
+result. No login, cookies, browser, or clicks are involved.
+
+Requires **Node.js >= 18** at runtime (only for the bundled POPRF bridge).
+
+```python
+from brave_url_decloak.decrypt import decrypt_token, decrypt_url
+
+decrypt_token(token)                       # bare token
+decrypt_url("https://search.brave.com/go/v1#<token>")
+```
+
+```sh
+brave-decrypt <cloak-url-or-token> [<cloak-url-or-token> ...]
+```
+
+Errors are typed (`InvalidCloakDataError`, `NodeBridgeError`,
+`PoprfRejectedError`, `DerivationServiceError`) and the flow fails closed.
+
+The manual-confirmation observation CLI lives separately; see
+`CONTRACT.observe-cli.md`. The reverse-engineered protocol is written up in
+`~/Documents/brave-url-cloak-mechanism.md`.
 
 ## Development
 

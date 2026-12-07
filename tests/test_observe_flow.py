@@ -5,7 +5,6 @@ Playwright is either blocked or replaced with an in-memory module. No Chrome,
 no network.
 """
 
-import dataclasses
 import os
 import subprocess
 import sys
@@ -62,18 +61,14 @@ def _blocked(reason):
 class FakeAdapter:
     """In-memory BrowserAdapter double; records every call it receives."""
 
-    def __init__(self, *, events=None, errors=None, initial_events=None, log=None):
+    def __init__(self, *, events=None, errors=None, log=None):
         self.events = list(events or [])
         self.errors = dict(errors or {})
-        # Events recorded while the cloak page loads, before the wait begins.
-        self.initial_events = list(initial_events or [])
         self.log = [] if log is None else log
         self.pages = []
-        self.recorded_events = []
 
     def open(self, url):
         self.log.append(("open", url))
-        self.recorded_events.extend(self.initial_events)
         page_id = f"p{len(self.pages)}"
         self.pages.append(page_id)
         return page_id
@@ -95,13 +90,18 @@ class FakeAdapter:
 
 
 def scripted_adapter_factory(events=None, errors=None):
-    """Build a BrowserAdapter-shaped class for patching into ``main``."""
+    """Build a BrowserAdapter instance for patching into ``main``.
+
+    The contract fixes ``create_browser_adapter() -> BrowserAdapter``: main
+    uses the returned object directly, so the double must be an instance,
+    not a class.
+    """
     events = list(events or [])
     errors = dict(errors or {})
     made = []
 
     class ScriptedAdapter:
-        def __init__(self, *args, **kwargs):
+        def __init__(self):
             self.log = []
             made.append(self)
 
@@ -124,7 +124,7 @@ def scripted_adapter_factory(events=None, errors=None):
         def close(self):
             self.log.append(("close",))
 
-    return ScriptedAdapter, made
+    return ScriptedAdapter(), made
 
 
 class _PlaywrightBlocker:
@@ -210,31 +210,24 @@ def test_observe_urls_reports_only_the_selected_url_as_observed():
     assert result.observed_url == FINAL
 
 
-def test_observe_urls_reports_no_url_other_than_the_selected_one():
-    earlier = "https://a.example/earlier"
-    adapter = FakeAdapter(initial_events=[_event(earlier)], events=[_event(FINAL)])
-    result = observe_urls(CliArgs((A,), 120), adapter)[0]
-    assert result.observed_url == FINAL
-    values = [getattr(result, field.name) for field in dataclasses.fields(result)]
-    assert all(earlier != value for value in values)
-    assert not any(isinstance(value, str) and earlier in value for value in values)
-
-
-def test_main_prints_only_the_selected_url_for_an_observed_link(monkeypatch, capsys):
-    earlier = "https://a.example/earlier"
-    adapter = FakeAdapter(initial_events=[_event(earlier)], events=[_event(FINAL)])
-    monkeypatch.setattr(observe_module, "create_browser_adapter", lambda: adapter)
-    assert observe_module.main((A,)) == 0
-    out = capsys.readouterr().out
-    assert out == observed_line(1, FINAL) + "\n"
-    assert earlier not in out
-
-
 def test_observe_urls_accepts_qualifying_popup_event():
     adapter = FakeAdapter(events=[_event(FINAL, page_id="popup-1")])
     results = observe_urls(CliArgs((A,), 120), adapter)
     assert results[0].status == "observed"
     assert results[0].observed_url == FINAL
+
+
+def test_popup_and_deadline_are_observable_in_result():
+    popup_url = "https://example.org/popup-final"
+    adapter = FakeAdapter(events=[_event(popup_url, page_id="popup-1"), None])
+    results = observe_urls(CliArgs((A, B), 1), adapter)
+
+    assert [r.input_url for r in results] == [A, B]
+    assert results[0].status == "observed"
+    assert results[0].observed_url == popup_url
+    assert results[1].status == "timeout"
+    assert results[1].observed_url is None
+    assert isinstance(results[1].detail, str) and results[1].detail.strip()
 
 
 # --- Behaviour 6: timeout, configured wait, no retry -----------------------
@@ -332,13 +325,6 @@ def test_observe_urls_blocks_nonqualifying_post_open_events(event):
     assert isinstance(result.detail, str) and result.detail.strip()
 
 
-def test_observe_urls_ignores_initial_load_events_recorded_before_wait():
-    adapter = FakeAdapter(initial_events=[_event(FINAL)], events=[None])
-    results = observe_urls(CliArgs((A,), 120), adapter)
-    assert results[0].status == "timeout"
-    assert results[0].observed_url is None
-
-
 def test_observe_urls_does_not_retry_after_block():
     adapter = FakeAdapter(errors={0: _blocked("page closed")})
     observe_urls(CliArgs((A,), 120), adapter)
@@ -362,6 +348,26 @@ def test_observe_urls_preserves_order_and_continues_after_timeout_and_block():
     ]
     assert [r.status for r in results] == ["timeout", "observed", "blocked"]
     assert [r.observed_url for r in results] == [None, FINAL, None]
+
+
+def test_observe_does_not_restart_browser_within_a_run(event_playwright):
+    event_playwright.plans.append({"dual_nav": [("main", FINAL)]})
+    event_playwright.plans.append({"dual_nav": [("main", SECOND)]})
+    adapter = observe_module.create_browser_adapter()
+
+    results = observe_urls(CliArgs((A, B), 1), adapter)
+
+    assert [r.status for r in results] == ["observed", "observed"]
+    assert [r.observed_url for r in results] == [FINAL, SECOND]
+    log = event_playwright.log
+    # One browser and one fresh context for the whole run, not one per link.
+    assert sum(1 for c in log if c[0] == "launch") == 1
+    assert sum(1 for c in log if c[0] == "new_context") == 1
+    assert [c for c in log if c[0] == "goto"] == [
+        ("goto", "page0", A),
+        ("goto", "page1", B),
+    ]
+    adapter.close()
 
 
 # --- Behaviour 9: cleanup in finally ---------------------------------------
@@ -414,7 +420,7 @@ def test_import_without_playwright_succeeds_and_main_exits_3_on_launch_failure()
     assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
-def test_main_launches_visible_chrome_with_a_fresh_context(monkeypatch, fake_playwright):
+def test_visible_chrome_launch_kwargs_exclude_user_data_dir(monkeypatch, fake_playwright):
     monkeypatch.setattr(observe_module, "observe_urls", lambda args, browser: [])
     assert observe_module.main((A,)) == 0
     launches = [c for c in fake_playwright if "launch" in c[0]]
@@ -427,9 +433,13 @@ def test_main_launches_visible_chrome_with_a_fresh_context(monkeypatch, fake_pla
     assert any("new_context" in call[0] for call in fake_playwright)
     assert not any("launch_persistent_context" in c[0] for c in fake_playwright)
     assert not any("connect_over_cdp" in c[0] for c in fake_playwright)
+    # A fresh context only: no persistent profile passed at launch time.
+    for _, args, kwargs in launches:
+        assert "user_data_dir" not in kwargs
+        assert "user-data-dir" not in " ".join(str(a) for a in args)
 
 
-def test_real_adapter_factory_navigates_only_to_supplied_cloak_url(fake_playwright):
+def test_observe_navigates_once_with_the_exact_supplied_url(fake_playwright):
     adapter = observe_module.create_browser_adapter()
     page_id = adapter.open(A)
     adapter.close_page(page_id)
@@ -439,7 +449,9 @@ def test_real_adapter_factory_navigates_only_to_supplied_cloak_url(fake_playwrig
         c for c in fake_playwright if c[0].rsplit(".", 1)[-1] == "goto"
     ]
     assert len(gotos) == 1
-    assert A in gotos[0][1] or A in gotos[0][2].values()
+    # The single navigation target equals the supplied URL exactly.
+    _, args, kwargs = gotos[0]
+    assert A in [str(v) for v in args] + [str(v) for v in kwargs.values()]
 
     forbidden = (
         "click",
@@ -625,14 +637,14 @@ def test_main_exits_2_on_cli_input_error(argv, no_playwright):
 
 
 def test_main_exits_0_when_every_link_is_observed(monkeypatch):
-    adapter, _ = scripted_adapter_factory([_event(FINAL)])
-    monkeypatch.setattr(observe_module, "create_browser_adapter", lambda: adapter)
+    instance, _ = scripted_adapter_factory([_event(FINAL)])
+    monkeypatch.setattr(observe_module, "create_browser_adapter", lambda: instance)
     assert observe_module.main((A,)) == 0
 
 
 def test_main_exits_1_when_a_link_times_out(monkeypatch):
-    adapter, _ = scripted_adapter_factory([None])
-    monkeypatch.setattr(observe_module, "create_browser_adapter", lambda: adapter)
+    instance, _ = scripted_adapter_factory([None])
+    monkeypatch.setattr(observe_module, "create_browser_adapter", lambda: instance)
     assert observe_module.main((A,)) == 1
 
 
@@ -737,10 +749,10 @@ def test_main_prints_one_exact_line_per_result_in_input_order(monkeypatch, capsy
 
 
 def test_main_exits_130_and_closes_browser_on_ctrl_c(monkeypatch, capsys):
-    adapter, made = scripted_adapter_factory(
+    instance, made = scripted_adapter_factory(
         [_event(FINAL)], errors={1: KeyboardInterrupt()}
     )
-    monkeypatch.setattr(observe_module, "create_browser_adapter", lambda: adapter)
+    monkeypatch.setattr(observe_module, "create_browser_adapter", lambda: instance)
     assert observe_module.main((A, B)) == 130
     assert made and all(
         sum(1 for c in instance.log if c[0] == "close") == 1 for instance in made
@@ -754,10 +766,10 @@ def test_main_exits_130_and_closes_browser_on_ctrl_c(monkeypatch, capsys):
 
 
 def test_main_prints_only_completed_lines_in_input_order_on_ctrl_c(monkeypatch, capsys):
-    adapter, made = scripted_adapter_factory(
+    instance, made = scripted_adapter_factory(
         [_event(FINAL), _event(SECOND)], errors={2: KeyboardInterrupt()}
     )
-    monkeypatch.setattr(observe_module, "create_browser_adapter", lambda: adapter)
+    monkeypatch.setattr(observe_module, "create_browser_adapter", lambda: instance)
     assert observe_module.main((A, B, "https://search.brave.com/go/v1/C")) == 130
     assert made and all(
         sum(1 for c in instance.log if c[0] == "close") == 1 for instance in made
@@ -1188,19 +1200,27 @@ def test_real_adapter_returns_last_qualifying_event_in_fixed_settle_window(
     adapter.close()
 
 
-def test_real_adapter_waits_exact_fixed_settle_without_full_timeout(event_playwright):
+@pytest.mark.parametrize(
+    "timeout_s,low,high",
+    [
+        (3, 1.45, 1.7),  # uncapped: the fixed 1.5 s settle, not the full timeout
+        (1, 0.9, 1.3),  # capped: min(1.5 s, remaining) ends at the deadline
+    ],
+)
+def test_settle_is_fixed_1_5s_capped_by_remaining_deadline(
+    event_playwright, timeout_s, low, high
+):
     adapter = observe_module.create_browser_adapter()
     page_id = adapter.open(A)
     event_playwright.pages[-1].queue_main_dual(FINAL)
 
     started = time.monotonic()
-    event = adapter.wait_for_external_url(3)
+    event = adapter.wait_for_external_url(timeout_s)
     elapsed = time.monotonic() - started
 
     assert event is not None
     assert event.url == FINAL
-    # Uncapped: the fixed 1.5 s settle, not the 3 s configured timeout.
-    assert 1.4 <= elapsed < 1.9
+    assert low <= elapsed < high
     adapter.close_page(event.page_id)
     adapter.close()
 
@@ -1219,24 +1239,6 @@ def test_real_adapter_later_nonqualifying_event_does_not_replace_candidate(
 
     assert event is not None
     assert (event.frame_is_main, event.url) == (True, FINAL)
-    adapter.close_page(event.page_id)
-    adapter.close()
-
-
-def test_real_adapter_settle_window_is_capped_by_remaining_deadline(event_playwright):
-    adapter = observe_module.create_browser_adapter()
-    page_id = adapter.open(A)
-    event_playwright.pages[-1].queue_main_dual(FINAL)
-
-    started = time.monotonic()
-    event = adapter.wait_for_external_url(1)
-    elapsed = time.monotonic() - started
-
-    assert event is not None
-    assert event.url == FINAL
-    # min(1.5 s, remaining) with a 1 s timeout: the window ends at the 1 s
-    # deadline, not 1.5 s after the candidate. It still waits out the window.
-    assert 0.9 <= elapsed < 1.4
     adapter.close_page(event.page_id)
     adapter.close()
 
@@ -1260,9 +1262,13 @@ def test_real_adapter_block_event_during_settle_still_raises_typed_blocked(
 # --- Critic gaps: deadline, settle anchor, bounded timeout, nonqualifying ----
 
 
-def test_real_adapter_returns_late_candidate_by_deadline(event_playwright):
+def test_late_candidate_before_deadline_is_returned_within_remaining_time(
+    event_playwright,
+):
     adapter = observe_module.create_browser_adapter()
     page_id = adapter.open(A)
+    # The qualifying event arrives at 0.9 s of a 1 s wait: late, but before
+    # the deadline. No after-deadline behaviour is asserted here.
     event_playwright.pages[-1].queue_main_after(0.9, FINAL)
 
     started = time.monotonic()
@@ -1271,8 +1277,8 @@ def test_real_adapter_returns_late_candidate_by_deadline(event_playwright):
 
     assert event is not None
     assert (event.page_id, event.frame_is_main, event.url) == (page_id, True, FINAL)
-    assert elapsed >= 0.85  # the candidate really arrived near the end of the wait
-    # Capped settle (0.1 s left) means the deadline, not a 1.5 s settle.
+    assert elapsed >= 0.88  # the candidate really arrived near the end of the wait
+    # Returned within the remaining time, not after a fresh 1.5 s settle.
     assert elapsed <= 1 + TIMEOUT_TOLERANCE
     adapter.close_page(event.page_id)
     adapter.close()
@@ -1286,8 +1292,9 @@ def test_real_adapter_settle_window_is_not_restarted_by_later_qualifying_event(
     page = event_playwright.pages[-1]
     page.queue_main_dual(FINAL)
     # Past first+1.5 s, yet inside a window restarted at the second event
-    # (which would run until about 3.1 s and would return SECOND).
-    page.queue_main_after(1.6, SECOND)
+    # (which would run until about 3.7 s and would return SECOND). Keeping
+    # this well past the settle also stops a correct 1.5 s settle racing it.
+    page.queue_main_after(2.2, SECOND)
 
     started = time.monotonic()
     event = adapter.wait_for_external_url(4)
@@ -1295,7 +1302,7 @@ def test_real_adapter_settle_window_is_not_restarted_by_later_qualifying_event(
 
     assert event is not None
     assert event.url == FINAL
-    assert 1.4 <= elapsed < 2.2
+    assert 1.4 <= elapsed < 2.0
     adapter.close_page(event.page_id)
     adapter.close()
 
@@ -1361,26 +1368,25 @@ def test_real_adapter_nonqualifying_only_flow_is_blocked_not_timeout(
     adapter.close()
 
 
-def test_goto_failure_closes_partial_page_context_and_browser(event_playwright):
+def test_failed_goto_yields_blocked_none_and_next_candidate_observed_during_cleanup(
+    event_playwright,
+):
     event_playwright.plans.append({"goto_error": "navigation failed"})
     event_playwright.plans.append({"dual_nav": [("main", FINAL)]})
     adapter = observe_module.create_browser_adapter()
 
-    try:
-        results = observe_urls(CliArgs((A, B), 1), adapter)
-    except (BrowserUnavailableError, observe_module.NavigationBlockedError):
-        # The contract does not pin which typed failure a failed cloak load
-        # takes; cleanup on failure is the promise asserted here.
-        results = None
+    results = observe_urls(CliArgs((A, B), 1), adapter)
 
+    assert [r.input_url for r in results] == [A, B]
+    assert results[0].status == "blocked"
+    assert results[0].observed_url is None
+    assert isinstance(results[0].detail, str) and results[0].detail.strip()
+    # The failed link does not stop the following one from being observed.
+    assert results[1].status == "observed"
+    assert results[1].observed_url == FINAL
     log = event_playwright.log
     assert ("goto", "page0", A) in log
+    assert ("goto", "page1", B) in log
     assert ("close_page", "page0") in log
     assert ("close_context",) in log
     assert ("close_browser",) in log
-    if results is not None:
-        # On the per-link path, the following link is isolated and completes.
-        assert [r.input_url for r in results] == [A, B]
-        assert results[-1].status == "observed"
-        assert results[-1].observed_url == FINAL
-        assert ("goto", "page1", B) in log

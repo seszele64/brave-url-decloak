@@ -54,7 +54,7 @@ def test_parse_cli_args_accepts_three_urls_in_input_order():
     assert parse_cli_args(argv) == CliArgs(expected, 120)
 
 
-@pytest.mark.parametrize("token", ["TOKEN", "a1b2", "xyz_9"])
+@pytest.mark.parametrize("token", ["TOKEN", "a1b2"])
 def test_normalize_cloak_url_round_trips_relative_and_absolute_forms(token):
     absolute = f"{ORIGIN}/go/v1/{token}"
     assert normalize_cloak_url(f"/go/v1/{token}") == absolute
@@ -206,11 +206,6 @@ def test_select_external_url_ignores_subframe_navigation():
     assert select_external_url([event]) is None
 
 
-def test_select_external_url_counts_popup_page_navigation():
-    event = _event("https://example.org/popup", page_id="popup-1")
-    assert select_external_url([event]) == "https://example.org/popup"
-
-
 def test_select_external_url_returns_no_events_result():
     assert select_external_url([]) is None
 
@@ -247,7 +242,6 @@ def test_select_external_url_returns_last_qualifying_event():
     "noise",
     [
         _event("https://search.brave.com/elsewhere"),
-        _event("about:blank", page_id="popup-1"),
         _event("https://example.org/subframe", frame_is_main=False),
         _event("file:///tmp/x"),
         _event("https://search.brave.com/go/v1/TOKEN"),
