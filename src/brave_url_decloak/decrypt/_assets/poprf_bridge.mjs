@@ -14,20 +14,16 @@ try {
 const bytes = (b64) => new Uint8Array(Buffer.from(b64, "base64"));
 
 function reply(payload) {
-  process.stdout.write(JSON.stringify(payload));
+  process.stdout.write(JSON.stringify(payload) + "\n");
 }
 
-let input = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", (chunk) => { input += chunk; });
-process.stdin.on("end", () => {
+function handleLine(line) {
   if (initError) {
     reply({ ok: false, error: `WASM init failed: ${initError}` });
-    process.exitCode = 1;
     return;
   }
   try {
-    const req = JSON.parse(input);
+    const req = JSON.parse(line);
     let result;
     if (req.op === "blind") {
       const out = blindBatch(
@@ -53,6 +49,21 @@ process.stdin.on("end", () => {
     reply({ ok: true, ...result });
   } catch (exc) {
     reply({ ok: false, error: exc && exc.message ? exc.message : String(exc) });
-    process.exitCode = 1;
+  }
+}
+
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  input += chunk;
+  const lines = input.split("\n");
+  input = lines.pop();
+  for (const line of lines) {
+    handleLine(line);
+  }
+});
+process.stdin.on("end", () => {
+  if (input.trim()) {
+    handleLine(input.trim());
   }
 });
