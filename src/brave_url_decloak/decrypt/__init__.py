@@ -9,6 +9,7 @@ from ._api import (
     decrypt_token,
     decrypt_url,
 )
+from ._api_batch import DecryptOutcome, decrypt_tokens, decrypt_urls
 
 __all__ = [
     "DecryptError",
@@ -18,4 +19,7 @@ __all__ = [
     "InvalidCloakDataError",
     "decrypt_token",
     "decrypt_url",
+    "DecryptOutcome",
+    "decrypt_tokens",
+    "decrypt_urls",
 ]
