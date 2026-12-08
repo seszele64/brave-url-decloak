@@ -354,6 +354,7 @@ def test_public_surface_and_required_seams_are_stable(runtime, signed_token, spa
     expected_public = {
         "DecryptError", "DerivationServiceError", "InvalidCloakDataError",
         "NodeBridgeError", "PoprfRejectedError", "decrypt_token", "decrypt_url",
+        "DecryptOutcome", "decrypt_tokens", "decrypt_urls",
     }
     assert _PUBLIC_SURFACE_BEFORE_CLI_IMPORT == expected_public
     # `cli` is bound on the package by importing the submodule above (and by
