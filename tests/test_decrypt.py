@@ -154,15 +154,73 @@ def test_http_scheme_is_preserved(monkeypatch):
 
 
 def test_timeout_is_forwarded_to_default_bridge(signed_token, monkeypatch):
-    seen = []
+    """Both hops carry the caller's timeout: selection and the bridge op call.
 
-    def spy(payload, *, timeout):
-        seen.append(timeout)
-        return fake_bridge(payload)
+    The selector receives ``timeout`` via ``_default_bridge_call``; the chosen
+    callable then invokes the real default bridge object obtained through the
+    contract-listed ``_api_runtime.get_default_bridge()`` seam.  Observing that
+    object's ``__call__(payload, *, timeout)`` kills an implementation that
+    selects correctly but hardcodes the per-op timeout.
+    """
+    from brave_url_decloak.decrypt import _api_runtime as runtime
 
-    monkeypatch.setattr(decrypt_pkg._api, "default_bridge", spy)
+    class LocalProcess:
+        def __init__(self):
+            self.written = []
+
+        def write_line(self, data):
+            self.written.append(bytes(data))
+
+        def read_line(self, timeout):
+            return json.dumps(fake_bridge(json.loads(self.written[-1]))).encode() + b"\n"
+
+        def close(self):
+            pass
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            pass
+
+    selection_timeouts = []
+    op_timeouts = []
+
+    runtime.shutdown()
+    monkeypatch.setattr(runtime, "_new_process", lambda path: LocalProcess())
+    real_bridge = runtime.get_default_bridge()
+
+    class BridgeSpy:
+        def __init__(self, bridge):
+            self._bridge = bridge
+
+        def __call__(self, payload, *, timeout):
+            op_timeouts.append((payload["op"], timeout))
+            return self._bridge(payload, timeout=timeout)
+
+        def close(self):
+            return self._bridge.close()
+
+        def reset_after_fork(self):
+            return self._bridge.reset_after_fork()
+
+    monkeypatch.setattr(runtime, "get_default_bridge", lambda: BridgeSpy(real_bridge))
+
+    real_factory = decrypt_pkg._api._default_bridge_call
+
+    def default_bridge_call(timeout):
+        selection_timeouts.append(timeout)
+        return real_factory(timeout)
+
+    monkeypatch.setattr(decrypt_pkg._api, "_default_bridge_call", default_bridge_call)
     decrypt_token(signed_token, http_post=fake_post, timeout=7)
-    assert seen == [7, 7]
+    runtime.shutdown()
+
+    assert selection_timeouts == [7, 7]
+    assert op_timeouts == [("blind", 7), ("finalize", 7)]
 
 
 # ---------- fail-closed behavior ----------

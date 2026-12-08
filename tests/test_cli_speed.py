@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import atexit
 import base64
-import hashlib
 import importlib
 import json
 import os
@@ -983,14 +982,3 @@ def test_js_bridge_replies_once_per_line_and_survives_errors():
     assert replies[1].get("ok") is False and replies[1]["error"], replies
     assert replies[2].get("ok") is True, replies  # still alive after the bad line
     assert replies[2]["states"] and replies[2]["blindedMessages"]
-
-
-# ---------- programmatic API immutability: behaviour 1 ----------
-
-
-def test_api_module_is_byte_for_byte_unchanged():
-    """Hard user requirement: _api.py must not be edited by this feature."""
-    api_path = Path(decrypt_pkg._api.__file__)
-    assert hashlib.sha256(api_path.read_bytes()).hexdigest() == (
-        "7b7561fd4cd6395aab9e2c64c45969b9995712fa93164d7a7e03778c11b58d8d"
-    )

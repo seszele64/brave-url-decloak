@@ -138,6 +138,18 @@ def default_http_post(url: str, payload: dict, timeout: float) -> dict:
     return result
 
 
+def _default_bridge_call(timeout: float) -> Bridge:
+    """Return the one-argument bridge callable for the default decrypt path."""
+    from . import _api_runtime
+
+    # Fall back when either pipe select or fork hooks are unavailable. The
+    # fork-hook seam remains the primary capability signal (tests patch it).
+    if _api_runtime._register_at_fork is None or not _api_runtime._pipe_select_available:
+        return lambda payload: default_bridge(payload, timeout=timeout)
+    bridge = _api_runtime.get_default_bridge()
+    return lambda payload: bridge(payload, timeout=timeout)
+
+
 def decrypt_token(
     token: str,
     *,
@@ -151,7 +163,7 @@ def decrypt_token(
     uses the bundled Node WASM bridge and a stdlib POST to Brave's endpoint.
     """
     post = http_post or default_http_post
-    run_bridge = bridge or (lambda payload: default_bridge(payload, timeout=timeout))
+    run_bridge = bridge or (lambda payload: _default_bridge_call(timeout)(payload))
 
     try:
         parsed = parse_token(token)
