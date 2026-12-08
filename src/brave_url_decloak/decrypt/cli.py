@@ -63,3 +63,7 @@ def main(argv: list[str] | None = None) -> int:
             failures += 1
             print(f"{index}. error: {value}", file=sys.stderr)
     return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
