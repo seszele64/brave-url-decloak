@@ -416,9 +416,56 @@ def test_each_item_sends_one_blind_one_finalize_and_one_post(tokens_for, post_sp
     assert all(outcome.ok for outcome in outcomes)
 
 
-def test_blind_payloads_are_contract_exact_and_one_per_token(tokens_for, post_spy):
+def test_duplicate_token_still_gets_its_own_blind_finalize_and_post(tokens_for, post_spy):
     tokens_fn = _require_public("decrypt_tokens")
-    tokens, _ = tokens_for(3)
+    tokens, urls = tokens_for(2)
+    items = [tokens[0], tokens[0], tokens[1]]
+    expected = [urls[0], urls[0], urls[1]]
+    assert items[0] == items[1] and items[1] != items[2]
+    seen = []
+
+    def bridge(payload):
+        seen.append(payload)
+        return _bridge_reply(payload)
+
+    outcomes = tokens_fn(items, bridge=bridge, http_post=post_spy)
+
+    assert len(seen) == 2 * len(items), "a duplicate token was skipped"
+    assert Counter(payload["op"] for payload in seen) == {
+        "blind": len(items), "finalize": len(items),
+    }
+    assert set(payload["op"] for payload in seen) == {"blind", "finalize"}
+    assert len(post_spy) == len(items), "a duplicate token's POST was memoized away"
+    assert [outcome.value for outcome in outcomes] == expected
+    assert all(outcome.ok and outcome.error is None for outcome in outcomes)
+    assert outcomes[0] == outcomes[1], "the duplicate items did not get equal outcomes"
+
+
+def test_blind_payloads_are_contract_exact_and_one_per_token(monkeypatch, post_spy):
+    tokens_fn = _require_public("decrypt_tokens")
+    # The 40-character sid comes from the token header, which is shared by one
+    # search but differs across searches/moments. Vary iat independently of the
+    # derivation index so a sid borrowed from a sibling token is detectable.
+    # One signer keeps every token valid under the single public-key setting.
+    signer = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(decrypt_pkg._api, "SIGNATURE_PUBLIC_KEY_B64", _public_key_b64(signer))
+    indices = [3, 4, 5]
+
+    def indexed_token(index, iat):
+        iv = bytes(range(12, 24))
+        plaintext = f"example.com/path-{index}".encode()
+        raw = (
+            bytes([1]) + b"N" * 8 + iat.to_bytes(4, "little")
+            + bytes([1]) + b"R" * 16 + bytes([0x80 | index])
+            + iv + AESGCM(KEY).encrypt(iv, plaintext, None)
+        )
+        raw += signer.sign(DOMAIN + raw)
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    tokens = [
+        indexed_token(index, 1700000000 + position)
+        for position, index in enumerate(indices)
+    ]
     seen = []
 
     def bridge(payload):
@@ -430,25 +477,56 @@ def test_blind_payloads_are_contract_exact_and_one_per_token(tokens_for, post_sp
     blinds = [payload for payload in seen if payload["op"] == "blind"]
     assert len(blinds) == len(tokens)
     expected_sids = {token[:40] for token in tokens}
-    assert len(expected_sids) == len(tokens)
+    assert len(expected_sids) > 1, "test tokens must have distinct session headers"
+    expected_inputs = Counter(
+        (base64.b64encode(str(index).encode()).decode(),) for index in indices
+    )
+    assert Counter(tuple(payload["inputsB64"]) for payload in blinds) == expected_inputs
     actual_sids = set()
     for payload in blinds:
         info = json.loads(base64.b64decode(payload["infoB64"]))
         assert info == {"d": "urlkey", "sid": info["sid"]}
         assert info["sid"] in expected_sids
+        index = int(base64.b64decode(payload["inputsB64"][0]))
+        assert index in indices
+        assert info["sid"] == tokens[indices.index(index)][:40]
+        assert payload["inputsB64"] == [base64.b64encode(str(index).encode()).decode()]
         actual_sids.add(info["sid"])
-        assert payload["inputsB64"] == [base64.b64encode(b"3").decode()]
     assert actual_sids == expected_sids, "a token's blind op was skipped or duplicated"
 
 
-def test_each_finalize_carries_only_its_own_blind_state(tokens_for, post_spy):
+def test_each_finalize_carries_only_its_own_blind_state(monkeypatch, post_spy):
     tokens_fn = _require_public("decrypt_tokens")
-    tokens, _ = tokens_for(3)
+    # Distinct 40-character headers (vary iat under one signer) make the
+    # sid == this token's header assertion able to catch a sibling's sid.
+    signer = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(decrypt_pkg._api, "SIGNATURE_PUBLIC_KEY_B64", _public_key_b64(signer))
+    indices = [3, 4, 5]
+
+    def indexed_token(index, iat):
+        iv = bytes(range(12, 24))
+        plaintext = f"example.com/path-{index}".encode()
+        raw = (
+            bytes([1]) + b"N" * 8 + iat.to_bytes(4, "little")
+            + bytes([1]) + b"R" * 16 + bytes([0x80 | index])
+            + iv + AESGCM(KEY).encrypt(iv, plaintext, None)
+        )
+        raw += signer.sign(DOMAIN + raw)
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    tokens = [
+        indexed_token(index, 1700000000 + position)
+        for position, index in enumerate(indices)
+    ]
+    assert len({token[:40] for token in tokens}) > 1, "tokens must have distinct session headers"
     exchange = []
     guard = threading.Lock()
 
     def bridge(payload):
         reply = _bridge_reply(payload)
+        if payload["op"] == "blind":
+            index = int(base64.b64decode(payload["inputsB64"][0]))
+            reply["states"] = [base64.b64encode(f"echo:state-{index}".encode()).decode()]
         with guard:
             exchange.append((payload, reply))
         return reply
@@ -457,18 +535,27 @@ def test_each_finalize_carries_only_its_own_blind_state(tokens_for, post_spy):
 
     blind_state = {}
     finalize_state = {}
-    marker = base64.b64encode(b"echo:").decode()
+    marker = base64.b64encode(b"echo:state-").decode().rstrip("=")
     for payload, reply in exchange:
         sid = json.loads(base64.b64decode(payload["infoB64"]))["sid"]
+        # Each token has its own session header here, and the per-token POPRF
+        # input identifies which blind/finalize pair this operation belongs to.
+        key = tuple(payload["inputsB64"])
+        index = int(base64.b64decode(key[0]))
+        assert index in indices
+        assert sid == tokens[indices.index(index)][:40]
         if payload["op"] == "blind":
-            blind_state[sid] = reply["states"][0]
+            blind_state[key] = reply["states"][0]
         else:
             carried = [text for text in _strings_in(payload) if text.startswith(marker)]
-            finalize_state[sid] = carried
-    assert set(blind_state) == {token[:40] for token in tokens}
+            finalize_state[key] = carried
+    expected_keys = {
+        (base64.b64encode(str(index).encode()).decode(),) for index in indices
+    }
+    assert set(blind_state) == expected_keys
     assert set(finalize_state) == set(blind_state)
-    for sid, state in blind_state.items():
-        assert finalize_state[sid] == [state], "a token reused another token's blinded state"
+    for key, state in blind_state.items():
+        assert finalize_state[key] == [state], "a token reused another token's blinded state"
 
 
 def test_five_tokens_spawn_once_and_write_ten_framed_lines_with_five_posts(
@@ -573,34 +660,60 @@ def test_two_concurrent_batch_calls_own_executors_and_share_one_bridge(
 # ---------- B4: input order and empty input ----------
 
 
-def test_results_are_in_input_order_when_posts_finish_in_reverse(tokens_for, monkeypatch):
+def test_results_are_in_input_order_when_posts_finish_in_reverse(monkeypatch):
     tokens_fn = _require_public("decrypt_tokens")
-    tokens, urls = tokens_for(3)
-    sids = [token[:40] for token in tokens]
-    released = {sid: threading.Event() for sid in sids}
+    # The shared sid cannot identify a token in the POST body, so give each
+    # item a distinct derivation index and relay it via the blinded element.
+    signer = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(decrypt_pkg._api, "SIGNATURE_PUBLIC_KEY_B64", _public_key_b64(signer))
+    # Non-monotonic on purpose: input order must not be derived from index order.
+    indices = [5, 3, 4]
+
+    def indexed_token(index):
+        iv = bytes(range(12, 24))
+        plaintext = f"example.com/path-{index}".encode()
+        raw = (
+            bytes([1]) + b"N" * 8 + (1700000000).to_bytes(4, "little")
+            + bytes([1]) + b"R" * 16 + bytes([0x80 | index])
+            + iv + AESGCM(KEY).encrypt(iv, plaintext, None)
+        )
+        raw += signer.sign(DOMAIN + raw)
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    tokens = [indexed_token(index) for index in indices]
+    urls = ["https://example.com/path-" + str(index) for index in indices]
+    released = {index: threading.Event() for index in indices}
     all_started = threading.Barrier(3, timeout=5)
     completion = []
 
     def bridge(payload):
+        reply = _bridge_reply(payload)
         if payload["op"] == "blind":
+            index = int(base64.b64decode(payload["inputsB64"][0]))
+            reply["blindedMessages"] = [
+                base64.b64encode(f"blind-{index}".encode()).decode()
+            ]
             all_started.wait()
-        return _bridge_reply(payload)
+        return reply
 
     def post(url, payload, timeout):
-        sid = payload["sid"]
-        if sid == sids[0]:
-            assert released[sids[1]].wait(5)
-        elif sid == sids[1]:
-            assert released[sids[2]].wait(5)
-        completion.append(sid)
-        released[sid].set()
+        marker = base64.b64decode(payload["blinded_element"]).decode()
+        assert marker.startswith("blind-")
+        index = int(marker.split("-", 1)[1])
+        assert index in indices
+        if index == indices[0]:
+            assert released[indices[1]].wait(5)
+        elif index == indices[1]:
+            assert released[indices[2]].wait(5)
+        completion.append(index)
+        released[index].set()
         return dict(DERIVATION_REPLY)
 
     monkeypatch.setattr(decrypt_pkg._api, "default_http_post", post)
 
     outcomes = tokens_fn(tokens, bridge=bridge, http_post=post, max_workers=3)
 
-    assert completion == [sids[2], sids[1], sids[0]], "posts did not finish in reverse order"
+    assert completion == [indices[2], indices[1], indices[0]], "posts did not finish in reverse order"
     assert [outcome.value for outcome in outcomes] == urls
     assert all(outcome.ok for outcome in outcomes)
 
@@ -783,7 +896,7 @@ def test_pipe_serializes_bridge_io_and_posts_overlap(
 
 
 def test_pid_change_drops_inherited_worker_without_teardown_and_starts_lazily(
-    runtime, spawner, tokens_for, monkeypatch,
+    runtime, spawner, tokens_for, post_spy, monkeypatch,
 ):
     tokens_fn = _require_public("decrypt_tokens")
     _require_batch()
@@ -809,6 +922,7 @@ def test_pid_change_drops_inherited_worker_without_teardown_and_starts_lazily(
     assert inherited.terminate_count == 0
     assert inherited.kill_count == 0
     assert inherited.wait_count == 0
+    assert len(post_spy) == 2 * len(tokens), "a result was memoized across the two calls"
 
 
 # ---------- B9: injection wins entirely ----------

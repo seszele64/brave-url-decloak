@@ -71,6 +71,8 @@ lookups; none is bound at import time by the code under test unless stated.
 Feature 1:
 - `brave_url_decloak.decrypt.decrypt_tokens`, `decrypt_urls`, `DecryptOutcome`
   (public names and `inspect.signature`).
+- `_api.SIGNATURE_PUBLIC_KEY_B64` — locally signed fixture tokens cannot validate
+  without patching the verification public key.
 - `_api.decrypt_token` and `_api.decrypt_url` — resolved from the module at call
   time; patch to a spy/fake to observe one call per item and the forwarded kwargs.
 - `_api_batch._make_pool(max_workers)` — returns an `Executor`; patch to record
@@ -81,6 +83,11 @@ Feature 1:
   `__call__(payload, *, timeout)`, `close()`, `reset_after_fork()`; and
   `_cli_runtime._new_process`, `_cli_runtime._make_pool`,
   `_cli_runtime.PersistentBridge`, `_cli_runtime.CliRuntime`.
+- `subprocess.Popen` — autouse-patched as a safety fence (no real Node spawn),
+  not a behavioural observation.
+- `sys.modules` (the `_http_pool` entry) — deleted/inspected to observe Behaviour
+  9's "never imports or consults `_http_pool`" requirement; a negative-import
+  observation.
 
 Feature 2:
 - `_api._default_http_post(url, payload, timeout)` — new internal selector for
