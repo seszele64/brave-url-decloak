@@ -138,6 +138,17 @@ def default_http_post(url: str, payload: dict, timeout: float) -> dict:
     return result
 
 
+_ORIGINAL_DEFAULT_HTTP_POST = default_http_post   # identity anchor for the override check
+
+
+def _default_http_post(url: str, payload: dict, timeout: float) -> dict:
+    current = default_http_post                   # module-global lookup at CALL time
+    if current is not _ORIGINAL_DEFAULT_HTTP_POST:
+        return current(url, payload, timeout)     # name-level override wins; no pool import
+    from . import _http_pool                      # lazy import; only on the real default path
+    return _http_pool.post(url, payload, timeout)
+
+
 def _default_bridge_call(timeout: float) -> Bridge:
     """Return the one-argument bridge callable for the default decrypt path."""
     from . import _api_runtime
@@ -162,7 +173,7 @@ def decrypt_token(
     ``http_post`` and ``bridge`` are injection seams for tests; production
     uses the bundled Node WASM bridge and a stdlib POST to Brave's endpoint.
     """
-    post = http_post or default_http_post
+    post = http_post or _default_http_post
     run_bridge = bridge or (lambda payload: _default_bridge_call(timeout)(payload))
 
     try:
