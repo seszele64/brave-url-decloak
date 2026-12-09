@@ -33,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -68,6 +69,10 @@ DECRYPT_TOKEN_SIGNATURE = (
 DECRYPT_URL_SIGNATURE = "(url: 'str', **kwargs) -> 'str'"
 _MISSING = object()
 
+# Captured before the autouse Popen fence is installed, so the behaviour-14
+# import audit can run a clean *Python* subprocess (never Node, never network).
+_REAL_POPEN = subprocess.Popen
+
 
 def _forbidden(*args, **kwargs):
     raise AssertionError("a forbidden path was taken: " + repr((args, kwargs)))
@@ -78,6 +83,24 @@ def _require_selector():
     if selector is _MISSING:
         pytest.fail("missing internal name _api._default_http_post (contract behaviour 13)")
     return selector
+
+
+def _reload_api_observing_eager_import():
+    """Run the package-level import path once, then restore module identity.
+
+    An eager module-level ``from . import _http_pool`` re-registers the pool in
+    ``sys.modules`` during the reload.  Restoring the module dict keeps class
+    and function identities (e.g. ``DerivationServiceError``) stable for the
+    rest of the suite; only the observable import side effect is retained.
+    """
+    api = decrypt_pkg._api
+    saved = dict(vars(api))
+    try:
+        importlib.reload(api)
+        assert HTTP_POOL not in sys.modules, "an eager import re-registered the pool on reload"
+    finally:
+        api.__dict__.clear()
+        api.__dict__.update(saved)
 
 
 def _require_batch():
@@ -335,6 +358,40 @@ def _spy_checkin(pool, monkeypatch):
     return seen
 
 
+def _concurrent_posts(pool, monkeypatch, n, token, factory=None):
+    """Drive n POSTs that all hold a checked-out connection simultaneously.
+
+    A barrier in the first n ``request`` calls holds every thread before any of
+    them can check in, so the pool must check out n distinct connections.  The
+    gate is removed afterwards: a later sequential POST must be free to reuse a
+    retained socket (contract Example row 1).
+    """
+    factory = factory if factory is not None else ConnFactory()
+    barrier = threading.Barrier(n, timeout=10)
+    gate_lock = threading.Lock()
+    gated = [0]
+
+    def make(host, port, timeout):
+        conn = factory(host, port, timeout)
+        with gate_lock:
+            if gated[0] < n:
+                gated[0] += 1
+                conn.on_request = lambda fake_conn: barrier.wait()
+        return conn
+
+    _install_factory(pool, monkeypatch, make)
+    with ThreadPoolExecutor(max_workers=n) as workers:
+        futures = [
+            workers.submit(decrypt_token, token, bridge=_fake_bridge)
+            for _ in range(n)
+        ]
+        outcomes = [future.result(timeout=10) for future in futures]
+    assert outcomes == [URL] * n
+    for conn in factory.created:
+        conn.on_request = None
+    return factory
+
+
 class _MissingPool:
     """Stand-in so a missing implementation fails inside the test body, not at collection."""
 
@@ -428,6 +485,9 @@ def test_injected_http_post_is_called_verbatim_and_never_imports_the_pool(
 ):
     _require_selector()
     monkeypatch.delitem(sys.modules, HTTP_POOL, raising=False)
+    # Reload the package-level selector module so an eager module-level import
+    # becomes observable; the helper restores _api's object identities.
+    _reload_api_observing_eager_import()
     calls = []
 
     def post(url, payload, timeout):
@@ -466,6 +526,9 @@ def test_injected_post_on_single_and_batch_calls_keeps_original_timeout(
 ):
     _require_selector()
     monkeypatch.delitem(sys.modules, HTTP_POOL, raising=False)
+    # Same reload probe as the single-call test: an eager package-level import
+    # would put the pool back in sys.modules before the injected calls run.
+    _reload_api_observing_eager_import()
     tokens, urls = tokens_for(2)
     seen = []
 
@@ -560,12 +623,13 @@ def test_connection_header_token_controls_checkin(
     assert len(_entries(pool)) == (1 if retained else 0)
 
 
-def test_pid_change_at_checkin_discards_instead_of_retaining(
+def test_pid_change_at_checkin_drops_inherited_connection_without_close_or_retaining(
     pool, signed_token, monkeypatch,
 ):
     factory = _install_factory(pool, monkeypatch, ConnFactory())
-    # PID changes *during* the POST: checkout must still see the owner PID,
-    # check-in must see the new one.
+    # PID changes *during* the POST: the connection was created before the flip,
+    # so at check-in its creating PID differs from the calling process.  Behaviour
+    # 20 drops such an inherited entry silently — no close, no signal, no retain.
     current_pid = [os.getpid()]
     monkeypatch.setattr(pool, "getpid", lambda: current_pid[0])
 
@@ -584,7 +648,8 @@ def test_pid_change_at_checkin_discards_instead_of_retaining(
     assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
 
     assert len(factory.created) == 1
-    assert factory.created[0].close_count == 1
+    assert factory.created[0].close_count == 0, "an inherited connection was closed"
+    assert factory.created[0].teardown_calls == [], "an inherited connection was signalled"
     assert _entries(pool) == []
 
 
@@ -610,12 +675,11 @@ def test_non_2xx_status_is_not_a_checkin_condition_but_still_raises(
 def test_nine_posts_retain_eight_close_one_and_the_tenth_reuses(
     pool, signed_token, monkeypatch,
 ):
-    factory = _install_factory(pool, monkeypatch, ConnFactory())
+    # Sequential posts reuse one socket, so the cap can only be reached when
+    # nine connections are checked out at once (behaviour 18).
+    factory = _concurrent_posts(pool, monkeypatch, 9, signed_token)
 
-    for _ in range(9):
-        assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
-
-    retained = [conn for conn in factory.created if conn.close_count == 0]
+    retained = [entry.conn for entry in _entries(pool)]
     assert len(factory.calls) == 9
     assert len(retained) == 8, "the retained-idle cap is not eight"
     assert sum(conn.close_count for conn in factory.created) == 1
@@ -632,15 +696,30 @@ def test_nine_posts_retain_eight_close_one_and_the_tenth_reuses(
     assert len(changed) == 1 and changed[0] in retained
 
 
+def test_nine_sequential_reusable_posts_hold_one_connection_and_one_pool_entry(
+    pool, signed_token, monkeypatch,
+):
+    # Behaviour 18's converse: the cap bounds retained idle sockets, not
+    # sequential reuse.  No clock advance and will_close=False throughout.
+    factory = _install_factory(pool, monkeypatch, ConnFactory())
+
+    for _ in range(9):
+        assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
+
+    assert len(factory.calls) == 1, "sequential POSTs created more than one connection"
+    assert len(factory.created) == 1
+    assert len(factory.created[0].request_bodies) == 9
+    assert factory.created[0].close_count == 0
+    assert len(_entries(pool)) == 1 and _entries(pool)[0].conn is factory.created[0]
+
+
 def test_cap_and_ttl_are_patchable_module_attributes(
     pool, signed_token, monkeypatch, clock,
 ):
     monkeypatch.setattr(pool, "_MAX_CONNECTIONS", 2)
     monkeypatch.setattr(pool, "_IDLE_TTL", 0.5)
-    factory = _install_factory(pool, monkeypatch, ConnFactory())
-
-    for _ in range(3):
-        assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
+    # Three simultaneous checkouts are needed to exceed the patched cap of 2.
+    factory = _concurrent_posts(pool, monkeypatch, 3, signed_token)
 
     assert len(factory.calls) == 3
     assert len(_entries(pool)) == 2
@@ -649,9 +728,13 @@ def test_cap_and_ttl_are_patchable_module_attributes(
     clock.now = 1.0
     assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
     assert len(factory.calls) == 4
-    assert sum(conn.close_count for conn in factory.created) == 2, (
+    # Both entries retained under the patched cap are now older than the
+    # patched TTL: checkout discards them and the fresh connection is retained.
+    assert all(conn.close_count == 1 for conn in factory.created[:-1]), (
         "an idle connection older than the patched TTL was not discarded"
     )
+    assert len(_entries(pool)) == 1 and _entries(pool)[0].conn is factory.created[-1]
+    assert factory.created[-1].close_count == 0
 
 
 def test_idle_expiry_is_checked_on_checkout_with_no_reaper(
@@ -684,19 +767,34 @@ def test_pooled_request_raise_before_response_resends_once_with_identical_body(
 ):
     stale = FakeConn()
     fresh = FakeConn()
-    factory = _install_factory(pool, monkeypatch, ConnFactory([stale, fresh]))
+    closed_before_resend = []
+
+    def on_create(index, timeout):
+        if index == 2:
+            closed_before_resend.append(stale.close_count)
+
+    factory = _install_factory(
+        pool, monkeypatch, ConnFactory([stale, fresh], on_create=on_create),
+    )
 
     assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
     stale.request_error = http.client.RemoteDisconnected("remote end closed")
 
     assert decrypt_token(signed_token, bridge=_fake_bridge, timeout=7) == URL
 
+    assert stale.close_count == 1, "the stale socket was not discarded on the failure path"
+    assert closed_before_resend == [1], "the stale socket was still open when the re-send began"
+    assert fresh.close_count == 0
     assert len(factory.calls) == 2, "expected exactly one fresh re-send connection"
     assert factory.created[0] is stale and factory.created[1] is fresh
     assert stale.request_bodies[-1] == fresh.request_bodies[0] == _post_body(signed_token)
-    assert stale.getresponse_count == 0
+    # getresponse() runs once per attempt: the first, successful attempt used
+    # the pooled socket once; the failed attempt raised in request() before it.
+    assert stale.getresponse_count == 1
     assert fresh.getresponse_count == 1
     assert len(_entries(pool)) == 1 and _entries(pool)[0].conn is fresh
+    # The stepped clock stays at 0.0 here, so each factory call receives the
+    # full remaining budget of its own attempt (30.0, then 7.0).
     assert factory.calls[0][2] == 30.0 and factory.calls[1][2] == 7.0
 
 
@@ -705,7 +803,15 @@ def test_pooled_getresponse_raise_counts_as_no_bytes_and_resends_once(
 ):
     stale = FakeConn()
     fresh = FakeConn()
-    factory = _install_factory(pool, monkeypatch, ConnFactory([stale, fresh]))
+    closed_before_resend = []
+
+    def on_create(index, timeout):
+        if index == 2:
+            closed_before_resend.append(stale.close_count)
+
+    factory = _install_factory(
+        pool, monkeypatch, ConnFactory([stale, fresh], on_create=on_create),
+    )
 
     assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
     # The first POST answered successfully; arm the same pooled socket to fail
@@ -714,6 +820,9 @@ def test_pooled_getresponse_raise_counts_as_no_bytes_and_resends_once(
 
     assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
 
+    assert stale.close_count == 1, "the stale socket was not discarded on the failure path"
+    assert closed_before_resend == [1], "the stale socket was still open when the re-send began"
+    assert fresh.close_count == 0
     assert len(factory.calls) == 2
     assert stale.getresponse_count == 2
     assert fresh.getresponse_count == 1
@@ -731,6 +840,24 @@ def test_fresh_connection_failure_is_never_resent(pool, signed_token, monkeypatc
     assert str(caught.value).startswith("network failure calling /api/urlkey: ")
     assert len(str(caught.value)) <= 300
     assert len(factory.calls) == 1, "a fresh connection was re-sent"
+    assert fresh.close_count == 1, "a failed fresh connection was not discarded"
+    assert _entries(pool) == [], "a failed connection was left in the pool"
+
+
+def test_fresh_getresponse_failure_is_discarded_and_never_resent(
+    pool, signed_token, monkeypatch,
+):
+    conn = FakeConn(getresponse_error=http.client.RemoteDisconnected("no reply"))
+    factory = _install_factory(pool, monkeypatch, ConnFactory([conn]))
+
+    with pytest.raises(DerivationServiceError) as caught:
+        decrypt_token(signed_token, bridge=_fake_bridge)
+
+    assert str(caught.value).startswith("network failure calling /api/urlkey: ")
+    assert len(factory.calls) == 1, "a fresh getresponse failure was re-sent"
+    assert conn.getresponse_count == 1
+    assert conn.close_count == 1, "a failed fresh connection was not discarded"
+    assert _entries(pool) == [], "a failed connection was left in the pool"
 
 
 def test_pooled_failure_after_getresponse_returned_is_never_resent(
@@ -749,6 +876,8 @@ def test_pooled_failure_after_getresponse_returned_is_never_resent(
     assert len(str(caught.value)) <= 300
     assert len(factory.calls) == 1, "a response had been returned, yet a re-send happened"
     assert conn.getresponse_count == 2
+    assert conn.close_count == 1, "a pooled connection that failed in read() was not discarded"
+    assert _entries(pool) == [], "a failed pooled connection was left in the pool"
 
 
 def test_two_stale_failures_still_produce_at_most_one_resend(
@@ -767,6 +896,9 @@ def test_two_stale_failures_still_produce_at_most_one_resend(
     assert str(caught.value).startswith("network failure calling /api/urlkey: ")
     assert len(factory.calls) == 2, "a second re-send was attempted"
     assert stale.request_bodies[-1] == second.request_bodies[0]
+    assert stale.close_count == 1, "the stale socket was not discarded"
+    assert second.close_count == 1, "the failed re-send connection was not discarded"
+    assert _entries(pool) == [], "a failed connection was left in the pool"
 
 
 def test_resend_is_skipped_when_the_original_deadline_is_exhausted(
@@ -788,9 +920,27 @@ def test_resend_is_skipped_when_the_original_deadline_is_exhausted(
 
     assert str(caught.value) == TIMEOUT_MESSAGE
     assert len(factory.calls) == 1, "a re-send started with no budget left"
+    assert stale.close_count == 1, "the failed stale socket was not discarded"
+    assert _entries(pool) == [], "a failed connection was left in the pool"
 
 
 # ---------- B21: error mapping, markers and the 300-character bound ----------
+
+
+@pytest.mark.parametrize("status", [200, 201, 202, 204])
+def test_every_2xx_status_is_accepted_and_its_json_body_parsed(
+    status, pool, signed_token, monkeypatch,
+):
+    # The contract accepts the whole 2xx range, not merely status == 200.  The
+    # fake supplies a valid JSON body even at 204; no real HTTP layer is here.
+    conn = FakeConn(status=status)
+    factory = _install_factory(pool, monkeypatch, ConnFactory([conn]))
+
+    assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
+
+    assert conn.response.read_count == 1
+    assert len(factory.calls) == 1, "a 2xx status triggered an error or re-send"
+    assert len(_entries(pool)) == 1
 
 
 @pytest.mark.parametrize("case,expected", [
@@ -817,6 +967,22 @@ def test_exact_error_messages_for_status_and_json(
     assert "Traceback" not in str(caught.value)
     assert len(str(caught.value)) <= 300
     assert len(factory.calls) == 1, "an HTTP/JSON error triggered a re-send"
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 399, 400, 503])
+def test_non_2xx_statuses_including_redirects_raise_and_are_not_followed(
+    status, pool, signed_token, monkeypatch,
+):
+    # The pooled path does not follow redirects: a 3xx is just a non-2xx status.
+    conn = FakeConn(status=status)
+    factory = _install_factory(pool, monkeypatch, ConnFactory([conn]))
+
+    with pytest.raises(DerivationServiceError) as caught:
+        decrypt_token(signed_token, bridge=_fake_bridge)
+
+    assert str(caught.value) == f"HTTP {status} from /api/urlkey"
+    assert len(factory.calls) == 1, "a redirect was followed or the POST was re-sent"
+    assert conn.response.read_count == 1
 
 
 @pytest.mark.parametrize("error", [
@@ -867,7 +1033,9 @@ def test_node_bridge_error_markers_survive_the_pooled_default_path(
 def test_eight_barriered_posts_use_distinct_connections_without_holding_the_lock(
     pool, tokens_for, monkeypatch,
 ):
-    barrier = threading.Barrier(8, timeout=5)
+    request_barrier = threading.Barrier(8, timeout=5)
+    getresponse_barrier = threading.Barrier(8, timeout=5)
+    read_barrier = threading.Barrier(8, timeout=5)
     owners = []
     owners_lock = threading.Lock()
 
@@ -880,14 +1048,22 @@ def test_eight_barriered_posts_use_distinct_connections_without_holding_the_lock
     def on_request(conn):
         # If the pool lock were held during I/O, the eighth thread could never
         # reach this barrier; the failure would be a BarrierTimeout, not a ratio.
-        barrier.wait()
+        request_barrier.wait()
         with owners_lock:
             conn.thread = threading.get_ident()
+
+    def on_getresponse(conn):
+        getresponse_barrier.wait()
+
+    def on_read(response):
+        read_barrier.wait()
 
     original_factory = ConnFactory()
     def make(host, port, timeout):
         conn = factory_call(host, port, timeout)
         conn.on_request = on_request
+        conn.on_getresponse = on_getresponse
+        conn.response.on_read = on_read
         original_factory.calls.append((host, port, timeout))
         original_factory.created.append(conn)
         return conn
@@ -902,6 +1078,7 @@ def test_eight_barriered_posts_use_distinct_connections_without_holding_the_lock
     assert len({id(conn) for conn in owners}) == 8
     assert len({conn.thread for conn in owners}) == 8
     assert all(conn.getresponse_count == 1 for conn in owners)
+    assert all(conn.response.read_count == 1 for conn in owners)
 
 
 def test_fork_drops_inherited_connections_silently_and_creates_lazily(
@@ -928,18 +1105,119 @@ def test_fork_drops_inherited_connections_silently_and_creates_lazily(
     assert child.close_count == 1
 
 
+def test_pid_change_mid_post_never_closes_the_inherited_connection(
+    pool, signed_token, monkeypatch,
+):
+    # The checkout happens under the parent PID, then the POST is in flight
+    # when the child PID becomes visible.  An inherited connection must be
+    # dropped silently, not closed, signalled or retained by the child.
+    conn = FakeConn()
+    factory = _install_factory(pool, monkeypatch, ConnFactory([conn]))
+    current_pid = [os.getpid()]
+    monkeypatch.setattr(pool, "getpid", lambda: current_pid[0])
+
+    def flip_pid(fake_conn):
+        current_pid[0] = 987654
+
+    conn.on_request = flip_pid
+
+    assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
+
+    assert len(factory.calls) == 1
+    assert conn.close_count == 0, "the child closed a connection inherited mid-POST"
+    assert conn.teardown_calls == [], "the child signalled an inherited connection"
+    assert conn not in [entry.conn for entry in _entries(pool)]
+
+    pool.shutdown()
+    assert conn.close_count == 0, "child shutdown closed an inherited connection"
+    assert conn.teardown_calls == []
+
+
 def test_shutdown_closes_owned_idle_connections_and_empties_the_pool(
     pool, signed_token, monkeypatch,
 ):
-    factory = _install_factory(pool, monkeypatch, ConnFactory())
-    for _ in range(2):
-        assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
-    assert len(_entries(pool)) == 2
+    # Concurrent checkouts populate the pool with owned idle connections;
+    # sequential posts would reuse a single socket (contract Example row 1).
+    factory = _concurrent_posts(pool, monkeypatch, 3, signed_token)
+    retained = [entry.conn for entry in _entries(pool)]
+    assert len(retained) == 3
 
     pool.shutdown()
 
-    assert all(conn.close_count == 1 for conn in factory.created)
+    assert all(conn.close_count == 1 for conn in retained)
     assert _entries(pool) == []
+
+
+def test_reentrant_close_during_discard_does_not_deadlock(
+    pool, signed_token, monkeypatch, clock,
+):
+    reentries = []
+    reentered = [False]
+    original_checkout = pool._checkout
+
+    class ReentrantConn(FakeConn):
+        def close(self):
+            super().close()
+            if not reentered[0]:
+                reentered[0] = True
+                reentries.append(self)
+                original_checkout(POOL_KEY, clock() + 10.0)
+
+    def must_complete(target):
+        box = {}
+
+        def worker():
+            try:
+                box["value"] = target()
+            except BaseException as exc:
+                box["error"] = exc
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(5)
+        # A join-with-timeout deadlock detector, not a timing ratio.
+        assert not thread.is_alive(), "close() re-entering pool code deadlocked a discard path"
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    # Idle expiry on checkout discards the stale socket.
+    monkeypatch.setattr(pool, "_IDLE_TTL", 0.0)
+    stale = ReentrantConn()
+    _install_factory(pool, monkeypatch, ConnFactory([stale]))
+
+    def idle_expiry():
+        assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
+        clock.now = 1.0
+        assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
+
+    must_complete(idle_expiry)
+    assert stale.close_count == 1
+    assert reentries == [stale]
+
+    # Start the cap phase from an empty pool: the replacement connection from
+    # the expiry phase is still idle and unexpired under _IDLE_TTL = 30, so a
+    # ninth POST could legitimately reuse it.  shutdown() closes only this
+    # process-owned idle socket (the reentrant stale socket was discarded).
+    pool.shutdown()
+    assert _entries(pool) == []
+    assert stale.close_count == 1
+
+    # A cap-full check-in discards the surplus connection.
+    monkeypatch.setattr(pool, "_IDLE_TTL", 30.0)
+    reentered[0] = False
+    reentries.clear()
+
+    def cap_full():
+        return _concurrent_posts(
+            pool, monkeypatch, 9, signed_token,
+            ConnFactory([ReentrantConn() for _ in range(9)]),
+        )
+
+    factory = must_complete(cap_full)
+    assert len(factory.calls) == 9
+    assert sum(conn.close_count for conn in factory.created) >= 1
+    assert reentries, "the cap-full discard never reached close()"
 
 
 def test_lazy_module_import_registers_fork_and_atexit_hooks(pool, monkeypatch):
@@ -970,11 +1248,40 @@ def test_stdlib_only_and_new_connection_is_the_only_connection_source(
     )
     assert data["project"]["dependencies"] == ["cryptography>=41"]
 
-    factory = _install_factory(pool, monkeypatch, ConnFactory())
-    for _ in range(3):
-        assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
+    # Concurrent checkouts prove every POST came from the patched factory,
+    # rather than from some other connection source.
+    factory = _concurrent_posts(pool, monkeypatch, 3, signed_token)
     assert len(factory.calls) == 3
-    assert factory.created and all(conn in factory.created for conn in factory.created)
+    assert sorted(len(conn.request_bodies) for conn in factory.created) == [1, 1, 1]
+
+
+def test_http_pool_lazy_import_adds_no_third_party_module_in_a_clean_process(monkeypatch):
+    script = """
+import sys
+import brave_url_decloak.decrypt
+assert "brave_url_decloak.decrypt._http_pool" not in sys.modules
+baseline = set(sys.modules)
+import brave_url_decloak.decrypt._http_pool
+new = set(sys.modules) - baseline
+third_party = sorted(
+    name for name in new
+    if name.split(".")[0] not in sys.stdlib_module_names
+    and name.split(".")[0] != "brave_url_decloak"
+)
+assert third_party == [], f"non-stdlib imports on pool import: {third_party}"
+"""
+    # Restore the real Popen only for this Python import audit.  No Node and no
+    # network are involved; the autouse fence still governs every other test.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(subprocess, "Popen", _REAL_POPEN)
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 # ---------- deadline table ----------
@@ -1005,9 +1312,14 @@ def test_one_deadline_bounds_connect_write_getresponse_and_read(
 
     assert decrypt_token(signed_token, bridge=_fake_bridge, timeout=7) == URL
 
-    assert factory.calls == [("search.brave.com", 443, 6.0)]
-    assert conn.timeout_values == [5.0, 4.0, 3.0]
-    assert conn.sock.timeouts == [5.0, 4.0, 3.0]
+    # One deadline is set at entry with clock 0.0: 0 + 7 == 7.  Each phase
+    # recomputes remaining BEFORE it starts, from the clock reading the library
+    # can see at that moment: connect at 0.0 -> 7.0, write at 1.0 -> 6.0,
+    # getresponse at 2.0 -> 5.0, read at 3.0 -> 4.0.  The callbacks advance the
+    # clock only after their own call, so 6.0/5.0/4.0 are not observable there.
+    assert factory.calls == [("search.brave.com", 443, 7.0)]
+    assert conn.timeout_values == [6.0, 5.0, 4.0]
+    assert conn.sock.timeouts == [6.0, 5.0, 4.0]
     assert conn.getresponse_count == 1 and conn.response.read_count == 1
     assert len(checkins) == 1 and checkins[0][2] == 4.0
     assert _entries(pool)[0].last_used == 4.0
@@ -1024,14 +1336,13 @@ def test_exhausted_deadline_stops_before_each_io_phase(
         clock.now = 10.0
         clock.values = [0.0, 10.0]  # entry budget, then expired budget at connect
     elif phase == "write":
-        original_checkout = pool._checkout
-
-        def late_checkout(key, deadline):
-            result = original_checkout(key, deadline)
-            clock.now = 10.0
-            return result
-
-        monkeypatch.setattr(pool, "_checkout", late_checkout)
+        # Step the clock as the connection is created, after the connect budget
+        # has been computed: write then sees an exhausted budget.  Advancing it
+        # inside checkout would exhaust the budget at connect instead.
+        factory = _install_factory(
+            pool, monkeypatch,
+            ConnFactory([conn], on_create=lambda index, timeout: setattr(clock, "now", 10.0)),
+        )
     elif phase == "getresponse":
         conn.on_request = lambda fake_conn: setattr(clock, "now", 10.0)
     else:
@@ -1045,11 +1356,18 @@ def test_exhausted_deadline_stops_before_each_io_phase(
     if phase == "connect":
         assert factory.calls == []
     if phase == "write":
+        assert len(factory.calls) == 1, "the write phase was not reached"
         assert conn.request_bodies == []
+        assert conn.close_count == 1, "a connection discarded at write was not closed"
+        assert _entries(pool) == []
     if phase == "getresponse":
         assert len(conn.request_bodies) == 1 and conn.getresponse_count == 0
+        assert conn.close_count == 1, "a connection discarded before getresponse was not closed"
+        assert _entries(pool) == []
     if phase == "read":
         assert conn.getresponse_count == 1 and conn.response.read_count == 0
+        assert conn.close_count == 1, "a connection discarded before read was not closed"
+        assert _entries(pool) == []
 
 
 def test_checkout_lock_wait_consumes_the_single_deadline(clock, pool, signed_token, monkeypatch):
@@ -1099,7 +1417,9 @@ def test_cli_default_pool_path_keeps_output_order_and_exit_code(
     runtime.shutdown()
     monkeypatch.setattr(cli_runtime, "_make_pool", lambda workers: ThreadPoolExecutor(workers))
     processes = []
-    monkeypatch.setattr(runtime, "_new_process", lambda path: processes.append(
+    # The CLI builds its bridge through _cli_runtime.PersistentBridge, whose
+    # seam is _cli_runtime._new_process, not _api_runtime._new_process.
+    monkeypatch.setattr(cli_runtime, "_new_process", lambda path: processes.append(
         ScriptedBridge()
     ) or processes[-1])
     monkeypatch.setattr(decrypt_cli, "_is_bare_token", lambda item: True)
@@ -1139,7 +1459,7 @@ def test_cli_name_override_keeps_its_existing_seam(
     cli_runtime = importlib.import_module("brave_url_decloak.decrypt._cli_runtime")
     runtime.shutdown()
     monkeypatch.setattr(cli_runtime, "_make_pool", lambda workers: ThreadPoolExecutor(workers))
-    monkeypatch.setattr(runtime, "_new_process", lambda path: ScriptedBridge())
+    monkeypatch.setattr(cli_runtime, "_new_process", lambda path: ScriptedBridge())
     monkeypatch.setattr(decrypt_cli, "_is_bare_token", lambda item: True)
     factory = _install_factory(pool, monkeypatch, ConnFactory())
     posts = []
@@ -1186,6 +1506,10 @@ def test_one_shot_default_http_post_still_uses_urlopen_and_maps_errors(pool, mon
     assert timeout == 7
     assert request.full_url == URLKEY_URL
     assert request.data == b'{"a": 1}'
+    # The function itself sets only Content-Type; the Connection: close seen on
+    # the wire is added by urllib's handler, not by this Request (behaviour 24).
+    assert request.get_header("Connection") is None
+    assert request.header_items() == [("Content-type", "application/json")]
 
     def http_error(req, timeout):
         raise decrypt_pkg._api.urllib.error.HTTPError(req.full_url, 503, "no", {}, None)
@@ -1255,9 +1579,12 @@ def test_base_exception_from_default_post_propagates_without_checkin(
 
     assert caught.value is boom
     assert len(factory.calls) == 1, "a BaseException was treated as a stale socket"
-    assert len(checkins) == 1, "a BaseException path checked a connection in"
+    # The spy is installed after the warm-up POST, so it observes only the
+    # second call: a BaseException path never checks the socket back in.
+    assert len(checkins) == 0, "a BaseException path checked a connection in"
     assert _entries(pool) == []
-    assert conn.close_count == 0
+    assert conn.close_count == 0, "a BaseException path closed a connection"
+    assert conn.teardown_calls == []
 
 
 def test_base_exception_propagates_through_the_batch(pool, tokens_for, monkeypatch):
@@ -1272,6 +1599,8 @@ def test_base_exception_propagates_through_the_batch(pool, tokens_for, monkeypat
         _require_batch().decrypt_tokens(tokens, bridge=_fake_bridge)
 
     assert len(factory.calls) == 1
+    assert conn.close_count == 0, "a BaseException path closed a connection"
+    assert conn.teardown_calls == []
     assert _entries(pool) == []
 
 
@@ -1282,11 +1611,12 @@ def test_base_exception_propagates_out_of_the_cli_without_output(
     cli_runtime = importlib.import_module("brave_url_decloak.decrypt._cli_runtime")
     runtime.shutdown()
     monkeypatch.setattr(cli_runtime, "_make_pool", lambda workers: ThreadPoolExecutor(workers))
-    monkeypatch.setattr(runtime, "_new_process", lambda path: ScriptedBridge(
-        read_error=KeyboardInterrupt("cli stop")
-    ))
+    monkeypatch.setattr(cli_runtime, "_new_process", lambda path: ScriptedBridge())
     monkeypatch.setattr(decrypt_cli, "_is_bare_token", lambda item: True)
-    _install_factory(pool, monkeypatch, ConnFactory())
+    # Raise from the pooled POST rather than from the bridge, so the assertion
+    # below observes a real connection on a BaseException path.
+    conn = FakeConn(request_error=KeyboardInterrupt("cli stop"))
+    factory = _install_factory(pool, monkeypatch, ConnFactory([conn]))
 
     with pytest.raises(KeyboardInterrupt):
         decrypt_cli.main([signed_token])
@@ -1294,20 +1624,39 @@ def test_base_exception_propagates_out_of_the_cli_without_output(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "Traceback" not in captured.err
+    assert len(factory.calls) == 1
+    assert conn.close_count == 0, "a BaseException path closed a connection"
+    assert conn.teardown_calls == []
+    assert _entries(pool) == []
     runtime.shutdown()
 
 
-def test_base_exceptions_propagate_out_of_checkout_and_shutdown(pool, monkeypatch):
-    def raise_interrupt():
-        raise KeyboardInterrupt("clock")
+@pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit, GeneratorExit])
+def test_base_exceptions_propagate_out_of_checkout_and_shutdown(
+    exc_type, pool, signed_token, monkeypatch,
+):
+    factory = _install_factory(pool, monkeypatch, ConnFactory())
+    assert decrypt_token(signed_token, bridge=_fake_bridge) == URL
+    conn = factory.created[0]
 
-    monkeypatch.setattr(pool, "clock", raise_interrupt)
-    with pytest.raises(KeyboardInterrupt):
-        pool._checkout(POOL_KEY, 0.0)
+    def raise_from_clock():
+        raise exc_type("clock")
 
-    def raise_exit():
-        raise SystemExit("pid")
+    # Scoped so the fixture teardown keeps the real clock.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pool, "clock", raise_from_clock)
+        with pytest.raises(exc_type):
+            pool._checkout(POOL_KEY, 0.0)
+    assert conn.close_count == 0, "a BaseException in checkout closed a pooled socket"
 
-    monkeypatch.setattr(pool, "getpid", raise_exit)
-    with pytest.raises(SystemExit):
-        pool.shutdown()
+    def raise_from_getpid():
+        raise exc_type("pid")
+
+    # Scope this patch: the pool fixture's teardown calls shutdown(), which
+    # must see the real getpid or the teardown (and the atexit hook) breaks.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pool, "getpid", raise_from_getpid)
+        with pytest.raises(exc_type):
+            pool.shutdown()
+    assert conn.close_count == 0, "a BaseException in shutdown closed a pooled socket"
+    assert conn.teardown_calls == []

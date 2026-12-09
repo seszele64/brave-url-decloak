@@ -127,7 +127,10 @@ fresh timeout window.
     `(scheme, host, port)` — today `("https", "search.brave.com", 443)`. A
     checked-out connection belongs to exactly one thread until it is checked in.
     `_pool_lock` is never held while `request`, `getresponse` or `read` runs, so
-    POSTs across threads still overlap.
+    POSTs across threads still overlap. `_pool_lock` is held ONLY for dict
+    bookkeeping: expired and surplus entries are POPPED under the lock and
+    `_discard()` is called AFTER the lock is released, so a `close()` implementation
+    that re-enters pool code cannot deadlock.
 
 16. **Keep-alive semantics and check-in conditions.** A default POST sends headers
     exactly `{"Content-Type": "application/json"}` with NO `Connection` header key
@@ -135,19 +138,33 @@ fresh timeout window.
     ONLY IF all four hold: (a) it is still owned by the calling PID; (b)
     `response.will_close is False`; (c) `response.getheader("Connection")` does
     not contain a `close` token; (d) `len(entries) < _MAX_CONNECTIONS`. Otherwise
-    the connection is discarded. HTTP status is deliberately NOT one of the four
-    conditions: a fully drained non-2xx body may still be followed by a retained
-    connection while the error is raised normally.
+    the connection is discarded. Every connection that is NOT checked in must be
+    DISCARDED — `close()` called on it — on every error path, including a fresh
+    connection that fails in `request()` or `getresponse()`, a pooled connection
+    whose `read()` fails, and the STALE socket that triggered the single re-send
+    (closed before the re-send proceeds). A discarded connection is never returned
+    to the pool, and no error message contains traceback text. Two overrides apply
+    and are unchanged: behaviour 20 forbids `close()` on an inherited connection,
+    and behaviour 25 WINS on a `KeyboardInterrupt` / `SystemExit` / `GeneratorExit`
+    path — there is NO check-in AND NO `close()`. HTTP status is deliberately NOT
+    one of the four conditions: ANY status in 200-299 is accepted and its JSON body
+    parsed; any status outside 200-299 raises
+    `DerivationServiceError(f"HTTP {response.status} from /api/urlkey")`, and a 3xx
+    is non-2xx because the pooled path does NOT follow redirects. A fully drained
+    non-2xx body may still be followed by a retained connection while the error is
+    raised normally.
 
 17. **Fresh connection on miss / full pool / idle expiry.** On checkout an entry
     whose `clock() - last_used > _IDLE_TTL` is discarded and a fresh connection is
     created. No timer or reaper thread exists. A pool miss and a full pool also
     create fresh connections.
 
-18. **Cap behaviour.** `_MAX_CONNECTIONS = 8` bounds RETAINED IDLE connections. At
-    the cap a surplus owned connection is closed and not retained; an expired
-    connection is closed on checkout. Both `_MAX_CONNECTIONS` and `_IDLE_TTL` are
-    module attributes patchable by tests.
+18. **Cap behaviour.** `_MAX_CONNECTIONS = 8` bounds RETAINED IDLE connections, so
+    it only takes effect when more than `_MAX_CONNECTIONS` connections are checked
+    out concurrently; with sequential reusable POSTs the pool holds a single
+    entry and the cap is never reached. At the cap a surplus owned connection is
+    closed and not retained; an expired connection is closed on checkout. Both
+    `_MAX_CONNECTIONS` and `_IDLE_TTL` are module attributes patchable by tests.
 
 19. **Stale-socket re-send, exactly.** At most ONE re-send per POST, and only when
     BOTH conditions hold: (a) the connection came from the pool — a reused
@@ -156,21 +173,30 @@ fresh timeout window.
     `getresponse()` never returned. A raise FROM `getresponse()` counts as "no
     response bytes received"; only a successful `getresponse()` sets the
     bytes-seen flag. There is no re-send once `getresponse()` has returned, nor for
-    a fresh-connection failure, an HTTP error status, invalid or non-object JSON,
-    or an exhausted deadline. The re-send uses a FRESH connection and a
-    BYTE-IDENTICAL body under the original single deadline. If no budget remains,
-    raise instead of re-sending. This is transport-level stale-socket recovery,
-    not a semantic retry, and no other retry exists.
+    a fresh-connection failure, an HTTP error status (any status outside 200-299,
+    including a 3xx — the pooled path does NOT follow redirects), invalid or
+    non-object JSON, or an exhausted deadline. The re-send uses a FRESH connection
+    and a BYTE-IDENTICAL body under the original single deadline. If no budget
+    remains, raise instead of re-sending. The STALE socket that triggered the
+    re-send is DISCARDED — `close()` called — before the re-send proceeds
+    (behaviour 16). This is transport-level stale-socket recovery, not a semantic
+    retry, and no other retry exists.
 
 20. **Thread safety and fork safety.** Checkout and check-in are thread-safe. The
     pool records `_owner_pid`; on a PID change it drops inherited entries WITHOUT
     `close`, `shutdown`, `terminate`, `kill` or `wait`, replaces `_pool_lock`, and
-    creates fresh connections lazily. `shutdown()` and the `atexit` handler are
-    PID-aware and close only connections owned by the calling process. An
-    `after_in_child` hook is registered where available.
+    creates fresh connections lazily. A connection whose creating PID differs from
+    the calling process's PID is DROPPED WITHOUT `close()`, `shutdown`,
+    `terminate`, `kill` or `wait` — including when the PID changes between checkout
+    and check-in while a POST is in flight, and including from `shutdown()` and
+    the `atexit` handler. `shutdown()` and the `atexit` handler are PID-aware and
+    close ONLY connections owned by the calling process; only such connections may
+    ever be closed. An `after_in_child` hook is registered where available.
 
 21. **Error mapping and messages.** Identical to `default_http_post`: HTTP status
-    → `DerivationServiceError("HTTP <code> from /api/urlkey")`; transport failure
+    outside 200-299 (ANY status in 200-299 is accepted and its JSON body parsed; a
+    3xx is non-2xx and raises — the pooled path does NOT follow redirects) →
+    `DerivationServiceError("HTTP <code> from /api/urlkey")`; transport failure
     → `DerivationServiceError("network failure calling /api/urlkey: ...")`; bad
     JSON → `"/api/urlkey returned invalid JSON"`; non-object JSON →
     `"/api/urlkey returned a non-object response"`. No new error class, no
@@ -218,6 +244,20 @@ fresh timeout window.
 | `close()` failure during discard | swallowed | `except Exception: pass`; no message |
 | `KeyboardInterrupt` / `SystemExit` / `GeneratorExit` | propagated unchanged | — |
 
+Status rule (binding): ANY status in 200-299 is accepted and its JSON body parsed;
+any status outside 200-299 raises
+`DerivationServiceError(f"HTTP {response.status} from /api/urlkey")`. The pooled
+path does NOT follow redirects: a 3xx is a non-2xx status and raises.
+
+Resource-safety rule (binding): every connection NOT checked in is DISCARDED
+(`close()` called) on every error path per behaviour 16 — including a fresh
+connection failing in `request()` / `getresponse()`, a pooled connection whose
+`read()` fails, and the STALE socket before the single re-send. A discarded
+connection is never returned to the pool, and no message contains traceback text.
+Behaviour 25 WINS: on `KeyboardInterrupt` / `SystemExit` / `GeneratorExit` there
+is NO check-in AND NO `close()`; behaviour 20 forbids `close()` on an inherited
+connection.
+
 Every new message keeps its recognizable leading marker and is bounded to 300
 characters TOTAL; no traceback text is ever included. The pre-existing
 `NodeBridgeError` leading markers are preserved unchanged:
@@ -238,6 +278,9 @@ Feature 2 (new):
   `_http_pool._IDLE_TTL`, `_http_pool._after_in_child`, `_http_pool._checkout`,
   `_http_pool._checkin`, `_http_pool._discard`, `_http_pool._pool` (inspection
   only).
+- `decrypt_cli._is_bare_token` — established pre-existing CLI seam used by four
+  existing test files (`tests/test_decrypt.py`, `tests/test_cli_speed.py`,
+  `tests/test_api_speed.py`, `tests/test_http_pool.py`).
 - `os.register_at_fork` + `importlib.reload` as the hook-capture route; a test
   using it must save and restore the reloaded module's `_register_at_fork`.
 - `atexit.register` — inspectable; no unregister required.
@@ -250,7 +293,10 @@ body=json.dumps(payload).encode("utf-8"), headers={"Content-Type":
 "application/json"})` — fakes must accept keyword names `body` and `headers`, and
 tests assert no `Connection` header key is present. `getresponse()` is called once
 per attempt. `close()` is called only on discard/shutdown of a PROCESS-OWNED
-connection, never on an inherited one. The optional inspectable `timeout`
+connection, never on an inherited one: a connection whose creating PID differs
+from the calling process's PID is dropped without `close()`, `shutdown`,
+`terminate`, `kill` or `wait`, including when the PID changes between checkout and
+check-in mid-POST. The optional inspectable `timeout`
 attribute is assigned by `_apply_timeout`, and `sock.settimeout(remaining)` is
 called when `sock` exists. `_new_connection` receives `(host, port, timeout)` =
 `("search.brave.com", 443, remaining_budget)`.
@@ -285,7 +331,7 @@ tests, including CLI tests that patch `default_http_post`, must pass unchanged.
 |---|---|
 | Two sequential default `decrypt_token` calls, fake conn stays open, `will_close=False` | 1 `_new_connection` call, 2 `request(...)` calls with no `Connection` header, one check-in after each, two correct URLs |
 | Three POSTs with fake `will_close=True` | 3 connections created, each closed after the body read, pool empty |
-| Nine sequential POSTs, all reusable, cap 8 | 8 retained entries, 1 connection closed at the cap; the tenth POST reuses an existing connection |
+| Nine concurrent reusable POSTs, cap 8 | 9 connections created, 8 retained entries, 1 connection closed at the cap; a subsequent POST reuses one of the retained connections |
 | `_IDLE_TTL` patched to 0, two POSTs separated by advancing `clock` | first conn discarded on the second checkout (one `close()`), second connection created, no reaper thread |
 | Reused conn raises `RemoteDisconnected` in `request` with no response | exactly one re-send: fresh `_new_connection`, byte-identical body, one `deadline = clock() + timeout`, then success |
 | Reused conn raises AFTER `getresponse()` returned `status=200` | zero re-sends; `DerivationServiceError("network failure calling /api/urlkey: ...")` <= 300 chars |
@@ -310,8 +356,9 @@ tests, including CLI tests that patch `default_http_post`, must pass unchanged.
 
 2. **`_MAX_CONNECTIONS = 8` and `_IDLE_TTL = 30.0`.** Rationale: 8 matches
    `_api_batch._DEFAULT_MAX_WORKERS = 8` and `_cli_runtime._MAX_WORKERS = 8`, so an
-   eight-item batch can reuse eight connections while bounding Brave-side fd
-   usage. 30 s is long enough to amortise the measured ~123 ms connect cost across
+   eight-worker batch can check out eight connections at once and retain them,
+   bounding Brave-side fd usage; the cap constrains concurrency, not sequential
+   reuse. 30 s is long enough to amortise the measured ~123 ms connect cost across
    a burst and short enough that an early Brave-side idle close is covered by the
    one-shot stale re-send; there is no background reaper. Trade-off: retained
    sockets persist for up to 30 s after the last use.
